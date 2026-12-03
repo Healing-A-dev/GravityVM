@@ -1,25 +1,29 @@
-import tables
+import tables, sets
 import strutils
 import ../../../../core/memory
+import ../../../../core/peephole
 
 var vm_transpiler_javascript* = initTable[string, proc(d0: string, d1: string, d2: string): string]()
 var labelCounter = 0
 var isFirstLabel = true
+var currentFuncFrameAllocated = false
 
 proc resolveJs(arg: string): string =
     if arg.len == 0 or arg == "0": return "0"
     let cleanArg = arg.strip().replace("!", "").replace("[", "").replace("]", "")
 
     if cleanArg == "%rax" or cleanArg == "sra" or cleanArg == "r0": return "r0"
-    if cleanArg in ["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]:
+    if cleanArg == "r1" or cleanArg == "%rdi": return "Brdi"
+    if cleanArg == "r2" or cleanArg == "%rsi": return "Brsi"
+    if cleanArg == "r3" or cleanArg == "%rdx" or cleanArg == "srd": return "srd"
+    if cleanArg == "r4" or cleanArg == "%rcx" or cleanArg == "src": return "src"
+    if cleanArg == "r5" or cleanArg == "%r8": return "Br8"
+    if cleanArg == "r6" or cleanArg == "%r9": return "Br9"
+    if cleanArg in ["r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]:
         return cleanArg
     if cleanArg == "%rbx" or cleanArg == "srb": return "srb"
-    if cleanArg == "%rcx" or cleanArg == "src": return "src"
-    if cleanArg == "%rdx" or cleanArg == "srd": return "srd"
     if cleanArg == "%rsp" or cleanArg == "rsp": return "rsp"
     if cleanArg == "%rbp" or cleanArg == "rbp": return "rbp"
-    if cleanArg in ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"]:
-        return "B" & cleanArg[1..^1]
     if cleanArg == "sre": return "sre"
     if cleanArg == "srnl": return "\"\\n\""
 
@@ -144,8 +148,22 @@ vm_transpiler_javascript["LBL"] = proc(d0: string, d1: string, d2: string): stri
     else:
         s &= "                pc = \"" & clean & "\"; break;\n"
         s &= "            case \"" & clean & "\":\n"
+    if clean == "ENTRY" or clean in FUNC_SKIP_LABELS:
+        CURRENT_FUNC_NAME = ""
+        currentFuncFrameAllocated = false
     if clean.startsWith("F_"):
+        CURRENT_FUNC_NAME = clean
+        currentFuncFrameAllocated = false
         s &= "                stack[--rsp] = rbp; rbp = rsp;\n"
+        if FUNC_FRAME_INFO.hasKey(clean):
+            let info = FUNC_FRAME_INFO[clean]
+            let slots = info.totalFrame div 8
+            if slots > 0:
+                s &= "                rsp -= " & $slots & ";\n"
+                currentFuncFrameAllocated = true
+            let baseSlots = info.baseOff div 8
+            for idx, vreg in info.savedVRegs:
+                s &= "                stack[rbp - " & $(baseSlots + idx + 1) & "] = " & vreg & ";\n"
     return s
 
 vm_transpiler_javascript["JMP"] = proc(d0: string, d1: string, d2: string): string =
@@ -228,6 +246,11 @@ vm_transpiler_javascript["RET"] = proc(d0: string, d1: string, d2: string): stri
     var s = ""
     if d0 != "" and d0 != "0" and d0 != "00":
         s &= "            r0 = " & resolveJs(d0) & ";\n"
+    if CURRENT_FUNC_NAME.len > 0 and FUNC_FRAME_INFO.hasKey(CURRENT_FUNC_NAME):
+        let info = FUNC_FRAME_INFO[CURRENT_FUNC_NAME]
+        let baseSlots = info.baseOff div 8
+        for idx, vreg in info.savedVRegs:
+            s &= "            " & vreg & " = stack[rbp - " & $(baseSlots + idx + 1) & "];\n"
     s &= "            rsp = rbp; rbp = stack[rsp++]; pc = stack[rsp++]; break;\n"
     return s
 
@@ -321,6 +344,8 @@ vm_transpiler_javascript["MOV"] = proc(d0, d1, d2: string): string =
     return "            " & resolveJs(d0) & " = " & resolveJs(d1) & ";\n"
 
 vm_transpiler_javascript["NSUB"] = proc(d0, d1, d2: string): string =
+    if CURRENT_FUNC_NAME.len > 0 and currentFuncFrameAllocated:
+        return ""
     var val = resolveJs(d0)
     try:
         let intVal = parseInt(val)

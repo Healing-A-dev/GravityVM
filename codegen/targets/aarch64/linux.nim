@@ -1,11 +1,13 @@
-import std/[strutils, tables]
+import std/[strutils, tables, sets]
 import ../../../core/memory
+import ../../../core/peephole
 
 var aarch64_linux* = initTable[string, proc(d0: string, d1: string, d2: string): string]()
 var rodata_counter = 0
 var comp_counter = 0
 var current_section = "none"
 var labelCounter = 0
+var currentFuncFrameAllocated = false
 
 proc setSection(sec: string): string =
     if current_section == sec: return ""
@@ -14,23 +16,26 @@ proc setSection(sec: string): string =
 
 proc resolveReg(arg: string): string =
     var clean = arg.replace("!", "").replace("[", "").replace("]", "")
-    if clean.contains("sra") or clean == "%rax" or clean == "r0": return "x0"
-    if clean.startsWith("r"):
-        try:
-            let rIdx = parseInt(clean[1..^1])
-            if rIdx >= 0 and rIdx <= 15:
-                return "x" & $rIdx
-        except: discard
-    if clean.contains("srb") or clean == "%rbx": return "x1"
-    if clean.contains("src") or clean == "%rcx": return "x2"
-    if clean.contains("srd") or clean == "%rdx": return "x3"
-    if clean.contains("sre"): return "x4"
-    if clean == "%rdi": return "x0"
-    if clean == "%rsi": return "x1"
-    if clean == "%rdx": return "x2"
-    if clean == "%rcx": return "x3"
-    if clean == "%r8": return "x4"
-    if clean == "%r9": return "x5"
+    case clean
+    of "r0", "%rax", "sra": return "x0"
+    of "r1", "%rdi": return "x0"
+    of "r2", "%rsi": return "x1"
+    of "r3", "%rdx", "srd": return "x2"
+    of "r4", "%rcx", "src": return "x3"
+    of "r5", "%r8", "sre": return "x4"
+    of "r6", "%r9": return "x5"
+    of "r7", "%r10": return "x6"
+    of "r8", "%r11": return "x7"
+    of "r9", "%rbx", "srb": return "x19"
+    of "r10", "%r12": return "x20"
+    of "r11", "%r13": return "x21"
+    of "r12", "%r14": return "x22"
+    of "r13", "%r15": return "x23"
+    of "r14": return "x24"
+    of "r15": return "x25"
+    else: discard
+    if clean.contains("sra"): return "x0"
+    if clean.contains("srb"): return "x19"
     if clean.startsWith("x") and clean.len in [2, 3]: return clean
     return ""
 
@@ -182,6 +187,8 @@ aarch64_linux["LBL"] = proc(d0: string, d1: string, d2: string): string =
     var lbl = d0.replace("[", "").replace("]", "")
 
     if lbl == "ENTRY" and not generateObjectFile:
+        CURRENT_FUNC_NAME = ""
+        currentFuncFrameAllocated = false
         s.add("    .global _start\n")
         s.add("_start:\n")
         s.add("    ldr x0, [sp]\n")
@@ -194,12 +201,31 @@ aarch64_linux["LBL"] = proc(d0: string, d1: string, d2: string): string =
         s.add("ENTRY:\n")
         return s
     elif lbl == "ENTRY" and generateObjectFile:
+        CURRENT_FUNC_NAME = ""
+        currentFuncFrameAllocated = false
         s.add("    .global ENTRY\n")
+
+    if lbl in FUNC_SKIP_LABELS:
+        CURRENT_FUNC_NAME = ""
+        currentFuncFrameAllocated = false
 
     s.add(lbl & ":\n")
     if lbl.startsWith("F_"):
+        CURRENT_FUNC_NAME = lbl
+        currentFuncFrameAllocated = false
         s.add("    stp x29, x30, [sp, -16]!\n")
         s.add("    mov x29, sp\n")
+        if FUNC_FRAME_INFO.hasKey(lbl):
+            let info = FUNC_FRAME_INFO[lbl]
+            if info.totalFrame > 0:
+                if info.totalFrame <= 4095:
+                    s.add("    sub sp, sp, #" & $info.totalFrame & "\n")
+                else:
+                    s.add("    mov x16, #" & $info.totalFrame & "\n    sub sp, sp, x16\n")
+                currentFuncFrameAllocated = true
+            for idx, reg in info.savedArmRegs:
+                let off = info.baseOff + (idx + 1) * 8
+                s.add(storeStackOffset(reg, -off))
     return s
 
 aarch64_linux["CALL"] = proc(d0: string, d1: string, d2: string): string =
@@ -233,6 +259,11 @@ aarch64_linux["RET"] = proc(d0: string, d1: string, d2: string): string =
     var s = setSection(".text")
     if d0 != "" and d0 != "0" and d0 != "00":
         s.add(loadVal(d0, "x0"))
+    if CURRENT_FUNC_NAME.len > 0 and FUNC_FRAME_INFO.hasKey(CURRENT_FUNC_NAME):
+        let info = FUNC_FRAME_INFO[CURRENT_FUNC_NAME]
+        for idx, reg in info.savedArmRegs:
+            let off = info.baseOff + (idx + 1) * 8
+            s.add(loadStackOffset(reg, -off))
     s.add("    mov sp, x29\n")
     s.add("    ldp x29, x30, [sp], 16\n")
     s.add("    ret\n")
@@ -398,6 +429,22 @@ aarch64_linux["EQ"] = proc(d0: string, d1: string, d2: string): string =
     s.add(storeVal("x0", d2))
     return s
 
+aarch64_linux["JGE"] = proc(d0: string, d1: string, d2: string): string =
+    var s = setSection(".text")
+    s.add(loadVal(d0, "x9"))
+    s.add(loadVal(d1, "x10"))
+    s.add("    cmp x9, x10\n")
+    s.add("    b.ge " & d2.replace("[", "").replace("]", "") & "\n")
+    return s
+
+aarch64_linux["JLE"] = proc(d0: string, d1: string, d2: string): string =
+    var s = setSection(".text")
+    s.add(loadVal(d0, "x9"))
+    s.add(loadVal(d1, "x10"))
+    s.add("    cmp x9, x10\n")
+    s.add("    b.le " & d2.replace("[", "").replace("]", "") & "\n")
+    return s
+
 # --- Control Flow ---
 aarch64_linux["JMP"] = proc(d0: string, d1: string, d2: string): string =
     return setSection(".text") & "    b " & d0.replace("[", "").replace("]", "") & "\n"
@@ -446,6 +493,8 @@ aarch64_linux["WRITE"] = proc(d0: string, d1: string, d2: string): string =
     return s
 
 aarch64_linux["EXIT"] = proc(d0: string, d1: string, d2: string): string =
+    CURRENT_FUNC_NAME = ""
+    currentFuncFrameAllocated = false
     var s = setSection(".text")
     s.add("    bl F_main\n")
     if not generateObjectFile:
@@ -461,17 +510,20 @@ aarch64_linux["STR"] = proc(d0, d1, d2: string): string =
     let label = d0.replace("[", "").replace("]", "").replace("$", "")
     var hexContent = d1.replace("[", "").replace("]", "")
     var byteStr = ""
+    var byteCount = 0
 
     if hexContent.len > 0:
         for i in countup(0, hexContent.len - 2, 2):
             if i > 0: byteStr.add(", ")
             byteStr.add("0x" & hexContent[i .. i+1])
+            inc byteCount
     else:
         byteStr = "0"
 
+    let packedTag = ((uint64(byteCount) + 1'u64) shl 8) or 1'u64
     s.add("    .align 3\n")
     s.add(label & "_header:\n")
-    s.add("    .quad 1\n")
+    s.add("    .quad " & $packedTag & "\n")
     s.add(label & ":\n")
     if byteStr != "0":
         s.add("    .byte " & byteStr & ", 0\n")
@@ -740,6 +792,8 @@ aarch64_linux["MOV"] = proc(d0, d1, d2: string): string =
     return s
 
 aarch64_linux["NSUB"] = proc(d0, d1, d2: string): string =
+    if CURRENT_FUNC_NAME.len > 0 and currentFuncFrameAllocated:
+        return ""
     var size = 0
     try: size = parseInt(d0.replace("$", ""))
     except: size = 16

@@ -1,11 +1,13 @@
-import std/[strutils, tables]
+import std/[strutils, tables, sets]
 import ../../../core/memory
+import ../../../core/peephole
 
 var x86_64_darwin* = initTable[string, proc(d0: string, d1: string, d2: string): string]()
 var rodata_counter = 0
 var comp_counter = 0
 var current_section = "none"
 var labelCounter = 0
+var currentFuncFrameAllocated = false
 
 proc setSection(sec: string): string =
     if current_section == sec: return ""
@@ -69,24 +71,69 @@ proc getUniqueLabel(prefix: string): string =
   inc labelCounter
   return prefix & "_" & $labelCounter
 
-proc mov(src: string, dst: string): string =
-    if dst.startsWith("%"):
-        if src.startsWith("$str_"):
-            return "    lea " & src[1..^1] & "(%rip), " & dst & "\n"
-        elif src.startsWith("str_"):
-            return "    lea " & src & "(%rip), " & dst & "\n"
-        elif src.startsWith("$F_"):
-            return "    lea " & src[1..^1] & "(%rip), " & dst & "\n"
-    return "    mov " & src & ", " & dst & "\n"
+proc isReg(op: string): bool =
+  op.startsWith("%")
 
-proc cmp(src: string, dst: string): string =
-    if src.startsWith("$str_"):
-        return "    lea " & src[1..^1] & "(%rip), %r11\n    cmp %r11, " & dst & "\n"
-    elif src.startsWith("str_"):
-        return "    lea " & src & "(%rip), %r11\n    cmp %r11, " & dst & "\n"
-    elif src.startsWith("$F_"):
-        return "    lea " & src[1..^1] & "(%rip), %r11\n    cmp %r11, " & dst & "\n"
-    return "    cmp " & src & ", " & dst & "\n"
+proc isGpr(op: string): bool =
+  op.startsWith("%") and op != "%rsp" and op != "%rbp"
+
+proc isMem(op: string): bool =
+  op.contains("(")
+
+proc isImm(op: string): bool =
+  op.startsWith("$")
+
+proc isSymAddr(op: string): bool =
+  op.startsWith("$str_") or op.startsWith("str_") or op.startsWith("$F_")
+
+proc tryParseImm(op: string, val: var int64): bool =
+  if not op.startsWith("$"): return false
+  try:
+    val = parseBiggestInt(op[1..^1])
+    return true
+  except ValueError:
+    return false
+
+proc fitsImm32(op: string): bool =
+  var v: int64 = 0
+  if not tryParseImm(op, v): return true
+  return v >= -2147483648'i64 and v <= 2147483647'i64
+
+proc mov(src: string, dst: string): string =
+  if src == dst: return ""
+  if isSymAddr(src):
+    let sym = if src.startsWith("$"): src[1..^1] else: src
+    if isReg(dst):
+      return "    lea " & sym & "(%rip), " & dst & "\n"
+    return "    lea " & sym & "(%rip), %r11\n    mov %r11, " & dst & "\n"
+  if isMem(src) and isMem(dst):
+    return "    mov " & src & ", %r11\n    mov %r11, " & dst & "\n"
+  if isImm(src) and isMem(dst):
+    if not fitsImm32(src):
+      return "    movabs " & src & ", %r11\n    mov %r11, " & dst & "\n"
+    return "    movq " & src & ", " & dst & "\n"
+  if isImm(src) and isReg(dst) and not fitsImm32(src):
+    return "    movabs " & src & ", " & dst & "\n"
+  return "    mov " & src & ", " & dst & "\n"
+
+proc emitCmp(s0, s1: string): string =
+  if isSymAddr(s1):
+    let sym = if s1.startsWith("$"): s1[1..^1] else: s1
+    if isReg(s0):
+      return "    lea " & sym & "(%rip), %r11\n    cmp %r11, " & s0 & "\n"
+    return mov(s0, "%rax") & "    lea " & sym & "(%rip), %r11\n    cmp %r11, %rax\n"
+  if isReg(s0) and (not isImm(s1) or fitsImm32(s1)):
+    return "    cmp " & s1 & ", " & s0 & "\n"
+  if isMem(s0) and isImm(s1) and fitsImm32(s1):
+    return "    cmpq " & s1 & ", " & s0 & "\n"
+  if s1 == "%rax" and s0 != "%rax":
+    return "    mov %rax, %r11\n" & mov(s0, "%rax") & "    cmp %r11, %rax\n"
+  var res = mov(s0, "%rax")
+  if isImm(s1) and not fitsImm32(s1):
+    res.add("    movabs " & s1 & ", %r11\n    cmp %r11, %rax\n")
+  else:
+    res.add("    cmp " & s1 & ", %rax\n")
+  return res
 
 # --- OPCODES ---
 x86_64_darwin["STORE"] = proc(d0: string, d1: string, d2: string): string =
@@ -104,8 +151,7 @@ x86_64_darwin["STORE"] = proc(d0: string, d1: string, d2: string): string =
     if dest.startsWith("!") or dest.contains("(%rbp)"):
         let cleanDest = resolve(dest.replace("!", ""))
         to_append.add(setSection(".text"))
-        to_append.add(mov(resolve(src), "%r11"))
-        to_append.add("    mov %r11, " & cleanDest & "\n")
+        to_append.add(mov(resolve(src), cleanDest))
         return to_append
 
     var safeValue = src
@@ -118,10 +164,7 @@ x86_64_darwin["STORE"] = proc(d0: string, d1: string, d2: string): string =
     return to_append
 
 x86_64_darwin["UPD"] = proc(d0: string, d1: string, d2: string): string =
-    var to_append = setSection(".text")
-    to_append.add(mov(resolve(d1), "%r11"))
-    to_append.add("    mov %r11, " & resolve(d0) & "\n")
-    return to_append
+    return setSection(".text") & mov(resolve(d1), resolve(d0))
 
 x86_64_darwin["LBL"] = proc(d0: string, d1: string, d2: string): string =
     var to_append: string = ""
@@ -130,6 +173,8 @@ x86_64_darwin["LBL"] = proc(d0: string, d1: string, d2: string): string =
     to_append.add(setSection(".text"))
 
     if lbl == "ENTRY" and not generateObjectFile:
+        CURRENT_FUNC_NAME = ""
+        currentFuncFrameAllocated = false
         to_append.add("    .global _main\n")
         to_append.add("_main:\n")
         to_append.add("    push %rbp\n")
@@ -139,15 +184,31 @@ x86_64_darwin["LBL"] = proc(d0: string, d1: string, d2: string): string =
         to_append.add("    mov %rsp, _sys_stack_base(%rip)\n")
         return to_append
     elif lbl == "ENTRY" and generateObjectFile:
+        CURRENT_FUNC_NAME = ""
+        currentFuncFrameAllocated = false
         to_append.add("    .global _ENTRY\n")
         to_append.add("_ENTRY:\n")
         return to_append
 
+    if lbl in FUNC_SKIP_LABELS:
+        CURRENT_FUNC_NAME = ""
+        currentFuncFrameAllocated = false
+
     to_append.add(lbl & ":\n")
 
     if lbl.startsWith("F_"):
+        CURRENT_FUNC_NAME = lbl
+        currentFuncFrameAllocated = false
         to_append.add("    push %rbp\n")
         to_append.add("    mov %rsp, %rbp\n")
+        if FUNC_FRAME_INFO.hasKey(lbl):
+            let info = FUNC_FRAME_INFO[lbl]
+            if info.totalFrame > 0:
+                to_append.add("    sub $" & $info.totalFrame & ", %rsp\n")
+                currentFuncFrameAllocated = true
+            for idx, reg in info.savedRegs:
+                let off = info.baseOff + (idx + 1) * 8
+                to_append.add("    mov " & reg & ", -" & $off & "(%rbp)\n")
     return to_append
 
 x86_64_darwin["CALL"] = proc(d0: string, d1: string, d2: string): string =
@@ -164,8 +225,9 @@ x86_64_darwin["CALL"] = proc(d0: string, d1: string, d2: string): string =
     if argCount > 0:
         s.add("    add $" & $(argCount * 8) & ", %rsp\n")
 
-    if d2 != "00":
-        s.add("    mov %rax, " & resolve(d2) & "\n")
+    if d2 != "" and d2 != "00" and d2 != "0":
+        let dest = resolve(d2)
+        if dest != "%rax": s.add(mov("%rax", dest))
     return s
 
 x86_64_darwin["CALLD"] = proc(d0, d1, d2: string): string =
@@ -177,19 +239,24 @@ x86_64_darwin["CALLD"] = proc(d0, d1, d2: string): string =
         let popSize = parseInt(d2) * 8
         s.add("    add $" & $popSize & ", %rsp\n")
 
-    s.add("    mov %rax, " & resolve(d0) & "\n")
+    s.add(mov("%rax", resolve(d0)))
     return s
 
 x86_64_darwin["RET"] = proc(d0: string, d1: string, d2: string): string =
     var to_append = setSection(".text")
     if d0 != "" and d0 != "0" and d0 != "00":
         to_append.add(mov(resolve(d0), "%rax"))
+    if CURRENT_FUNC_NAME.len > 0 and FUNC_FRAME_INFO.hasKey(CURRENT_FUNC_NAME):
+        let info = FUNC_FRAME_INFO[CURRENT_FUNC_NAME]
+        for idx, reg in info.savedRegs:
+            let off = info.baseOff + (idx + 1) * 8
+            to_append.add("    mov -" & $off & "(%rbp), " & reg & "\n")
     to_append.add("    leave\n    ret\n")
     return to_append
 
 x86_64_darwin["PUSH"] = proc(d0: string, d1: string, d2: string): string =
     let r = resolve(d0)
-    if r.startsWith("$str_") or r.startsWith("str_") or r.startsWith("$F_"):
+    if isSymAddr(r) or (isImm(r) and not fitsImm32(r)):
         return setSection(".text") & mov(r, "%r11") & "    push %r11\n"
     return setSection(".text") & "    push " & r & "\n"
 
@@ -199,7 +266,7 @@ x86_64_darwin["GETARG"] = proc(d0: string, d1: string, d2: string): string =
     except: discard
     let offset = 16 + (index * 8)
     let src = $offset & "(%rbp)"
-    return setSection(".text") & "    mov " & src & ", %rax\n    mov %rax, " & resolve(d0) & "\n"
+    return setSection(".text") & mov(src, resolve(d0))
 
 x86_64_darwin["EXPO"] = proc(d0, d1, d2: string): string =
     let lbl: string = d0.replace("[","").replace("]","")
@@ -210,11 +277,13 @@ x86_64_darwin["ETRN"] = proc(d0, d1, d2: string): string =
     to_append.add("    # FFI SHIELD (DARWIN)\n")
     to_append.add("    push %r10\n")
     to_append.add("    push %r11\n")
+    to_append.add("    push %r15\n")
     to_append.add("    mov %rsp, %r15\n")
     to_append.add("    and $-16, %rsp\n")
     to_append.add("    xor %rax, %rax\n")
     to_append.add("    call _" & d0.replace("[","").replace("]","") & "\n")
     to_append.add("    mov %r15, %rsp\n")
+    to_append.add("    pop %r15\n")
     to_append.add("    pop %r11\n")
     to_append.add("    pop %r10\n")
     to_append.add("    shl $1, %rax\n")
@@ -223,25 +292,68 @@ x86_64_darwin["ETRN"] = proc(d0, d1, d2: string): string =
 
 # --- ARITHMETIC ---
 x86_64_darwin["ADD"] = proc(d0, d1, d2: string): string =
-    var s = setSection(".text") &
-           mov(resolve(d0), "%rax") &
-           "    add " & resolve(d1) & ", %rax\n" &
-           "    dec %rax\n"
-    if d2 != "" and d2 != "00" and d2 != "0":
-        let dest = resolve(d2)
-        if dest != "%rax":
-            s.add(mov("%rax", dest))
+    let s0 = resolve(d0)
+    let s1 = resolve(d1)
+    let dst = if d2 != "" and d2 != "00" and d2 != "0": resolve(d2) else: "%rax"
+    var s = setSection(".text")
+    var immVal: int64 = 0
+    if isGpr(s0) and isGpr(s1) and isGpr(dst):
+        return s & "    lea -1(" & s0 & ", " & s1 & "), " & dst & "\n"
+    if isGpr(s0) and tryParseImm(s1, immVal) and isGpr(dst):
+        let delta = immVal - 1
+        if delta == 0: return s & mov(s0, dst)
+        if delta >= -2147483647'i64 and delta <= 2147483647'i64:
+            if s0 == dst: return s & "    add $" & $delta & ", " & dst & "\n"
+            return s & "    lea " & $delta & "(" & s0 & "), " & dst & "\n"
+    if tryParseImm(s0, immVal) and isGpr(s1) and isGpr(dst):
+        let delta = immVal - 1
+        if delta == 0: return s & mov(s1, dst)
+        if delta >= -2147483647'i64 and delta <= 2147483647'i64:
+            if s1 == dst: return s & "    add $" & $delta & ", " & dst & "\n"
+            return s & "    lea " & $delta & "(" & s1 & "), " & dst & "\n"
+    if s1 == "%rax" and s0 != "%rax":
+        if isImm(s0) and not fitsImm32(s0):
+            s.add("    movabs " & s0 & ", %r11\n    add %r11, %rax\n")
+        else:
+            s.add("    add " & s0 & ", %rax\n")
+        s.add("    dec %rax\n")
+        s.add(mov("%rax", dst))
+        return s
+    s.add(mov(s0, "%rax"))
+    if isImm(s1) and not fitsImm32(s1):
+        s.add("    movabs " & s1 & ", %r11\n    add %r11, %rax\n")
+    else:
+        s.add("    add " & s1 & ", %rax\n")
+    s.add("    dec %rax\n")
+    s.add(mov("%rax", dst))
     return s
 
 x86_64_darwin["SUB"] = proc(d0, d1, d2: string): string =
-    var s = setSection(".text") &
-           mov(resolve(d0), "%rax") &
-           "    sub " & resolve(d1) & ", %rax\n" &
-           "    inc %rax\n"
-    if d2 != "" and d2 != "00" and d2 != "0":
-        let dest = resolve(d2)
-        if dest != "%rax":
-            s.add(mov("%rax", dest))
+    let s0 = resolve(d0)
+    let s1 = resolve(d1)
+    let dst = if d2 != "" and d2 != "00" and d2 != "0": resolve(d2) else: "%rax"
+    var s = setSection(".text")
+    var immVal: int64 = 0
+    if isGpr(s0) and tryParseImm(s1, immVal) and isGpr(dst):
+        let delta = 1 - immVal
+        if delta == 0: return s & mov(s0, dst)
+        if delta >= -2147483647'i64 and delta <= 2147483647'i64:
+            if s0 == dst: return s & "    sub $" & $(immVal - 1) & ", " & dst & "\n"
+            return s & "    lea " & $delta & "(" & s0 & "), " & dst & "\n"
+    if s1 == "%rax" and s0 != "%rax":
+        s.add("    mov %rax, %r11\n")
+        s.add(mov(s0, "%rax"))
+        s.add("    sub %r11, %rax\n")
+        s.add("    inc %rax\n")
+        s.add(mov("%rax", dst))
+        return s
+    s.add(mov(s0, "%rax"))
+    if isImm(s1) and not fitsImm32(s1):
+        s.add("    movabs " & s1 & ", %r11\n    sub %r11, %rax\n")
+    else:
+        s.add("    sub " & s1 & ", %rax\n")
+    s.add("    inc %rax\n")
+    s.add(mov("%rax", dst))
     return s
 
 x86_64_darwin["MUL"] = proc(d0, d1, d2: string): string =
@@ -323,49 +435,26 @@ x86_64_darwin["INC"] = proc(d0, d1, d2: string): string =
 x86_64_darwin["DEC"] = proc(d0, d1, d2: string): string =
     return setSection(".text") & "    subq $2, " & resolve(d0) & "\n"
 
-# --- LOGIC & COMPARISON ---
+# --- LOGIC & COMPARISON (Branchless!) ---
 x86_64_darwin["LT"] = proc(d0: string, d1: string, d2: string): string =
-    let lblTrue = getUniqueLabel("lt_true")
-    let lblDone = getUniqueLabel("lt_done")
-    var s = setSection(".text")
-    s.add(mov(resolve(d0), "%rax"))
-    s.add(cmp(resolve(d1), "%rax"))
-    s.add("    jl " & lblTrue & "\n")
-    s.add("    mov $1, %rax\n")
-    s.add("    jmp " & lblDone & "\n")
-    s.add(lblTrue & ":\n")
-    s.add("    mov $3, %rax\n")
-    s.add(lblDone & ":\n")
-    s.add("    mov %rax, " & resolve(d2) & "\n")
-    return s
+    let dst = if d2 != "" and d2 != "00" and d2 != "0": resolve(d2) else: "%rax"
+    return setSection(".text") & emitCmp(resolve(d0), resolve(d1)) & "    setl %al\n    movzbl %al, %eax\n    lea 1(%rax, %rax), %rax\n" & mov("%rax", dst)
 
 x86_64_darwin["GT"] = proc(d0: string, d1: string, d2: string): string =
-    let lblTrue = getUniqueLabel("gt_true")
-    let lblDone = getUniqueLabel("gt_done")
-    var s = setSection(".text")
-    s.add(mov(resolve(d0), "%rax"))
-    s.add(cmp(resolve(d1), "%rax"))
-    s.add("    jg " & lblTrue & "\n")
-    s.add("    mov $1, %rax\n")
-    s.add("    jmp " & lblDone & "\n")
-    s.add(lblTrue & ":\n")
-    s.add("    mov $3, %rax\n")
-    s.add(lblDone & ":\n")
-    s.add("    mov %rax, " & resolve(d2) & "\n")
-    return s
+    let dst = if d2 != "" and d2 != "00" and d2 != "0": resolve(d2) else: "%rax"
+    return setSection(".text") & emitCmp(resolve(d0), resolve(d1)) & "    setg %al\n    movzbl %al, %eax\n    lea 1(%rax, %rax), %rax\n" & mov("%rax", dst)
 
 x86_64_darwin["EQ"] = proc(d0: string, d1: string, d2: string): string =
-    let lblTrue = "L_EQ_T_" & $comp_counter
-    let lblDone = "L_EQ_D_" & $comp_counter
-    comp_counter.inc()
-    var s = setSection(".text")
-    s.add(mov(resolve(d0), "%rax"))
-    s.add(cmp(resolve(d1), "%rax"))
-    s.add("    je " & lblTrue & "\n")
-    s.add("    mov $1, %rax\n    jmp " & lblDone & "\n")
-    s.add(lblTrue & ":\n    mov $3, %rax\n")
-    s.add(lblDone & ":\n    mov %rax, " & resolve(d2) & "\n")
-    return s
+    let dst = if d2 != "" and d2 != "00" and d2 != "0": resolve(d2) else: "%rax"
+    return setSection(".text") & emitCmp(resolve(d0), resolve(d1)) & "    sete %al\n    movzbl %al, %eax\n    lea 1(%rax, %rax), %rax\n" & mov("%rax", dst)
+
+x86_64_darwin["JGE"] = proc(d0: string, d1: string, d2: string): string =
+    let lbl = d2.replace("[", "").replace("]", "")
+    return setSection(".text") & emitCmp(resolve(d0), resolve(d1)) & "    jge " & lbl & "\n"
+
+x86_64_darwin["JLE"] = proc(d0: string, d1: string, d2: string): string =
+    let lbl = d2.replace("[", "").replace("]", "")
+    return setSection(".text") & emitCmp(resolve(d0), resolve(d1)) & "    jle " & lbl & "\n"
 
 # --- Control Flow ---
 x86_64_darwin["JMP"] = proc(d0: string, d1: string, d2: string): string =
@@ -381,10 +470,13 @@ x86_64_darwin["JEZ"] = proc(d0: string, d1: string, d2: string): string =
     return setSection(".text") & "    test %rax, %rax\n    jz " & d0.replace("[", "").replace("]", "") & "\n"
 
 x86_64_darwin["JF"] = proc(d0, d1, d2: string): string =
+    let r = resolve(d0)
+    let lbl = d1.replace("[", "").replace("]", "")
     var s = setSection(".text")
-    s.add(mov(resolve(d0), "%rax"))
-    s.add("    cmp $1, %rax\n")
-    s.add("    je " & d1 & "\n")
+    if isReg(r): s.add("    cmp $1, " & r & "\n")
+    elif isMem(r): s.add("    cmpq $1, " & r & "\n")
+    else: s.add(mov(r, "%rax") & "    cmp $1, %rax\n")
+    s.add("    je " & lbl & "\n")
     return s
 
 x86_64_darwin["CMP"] = proc(d0, d1, d2: string): string =
@@ -409,6 +501,8 @@ x86_64_darwin["WRITE"] = proc(d0: string, d1: string, d2: string): string =
     return setSection(".text") & "    mov " & resolve(arg) & ", %rdi\n    call _print_int\n"
 
 x86_64_darwin["EXIT"] = proc(d0: string, d1: string, d2: string): string =
+    CURRENT_FUNC_NAME = ""
+    currentFuncFrameAllocated = false
     var to_append = setSection(".text")
     to_append.add("    call F_main\n")
     if not generateObjectFile:
@@ -425,17 +519,20 @@ x86_64_darwin["STR"] = proc(d0, d1, d2: string): string =
     let label = resolve(d0).replace("$", "")
     var hexContent = d1.replace("[", "").replace("]", "")
     var byteStr = ""
+    var byteCount = 0
 
     if hexContent.len > 0:
         for i in countup(0, hexContent.len - 2, 2):
             if i > 0: byteStr.add(", ")
             byteStr.add("0x" & hexContent[i .. i+1])
+            inc byteCount
     else:
         byteStr = "0"
 
+    let packedTag = ((uint64(byteCount) + 1'u64) shl 8) or 1'u64
     s.add("    .align 3\n")
     s.add(label & "_header:\n")
-    s.add("    .quad 1\n")
+    s.add("    .quad " & $packedTag & "\n")
     s.add(label & ":\n")
     if byteStr != "0":
         s.add("    .byte " & byteStr & ", 0\n")
@@ -458,12 +555,8 @@ x86_64_darwin["READ"] = proc(d0: string, d1: string, d2: string): string =
 # --- MAP / ARRAY OPERATIONS ---
 x86_64_darwin["NEWMAP"] = proc(d0, d1, d2: string): string =
     var s = setSection(".text")
-    s.add("    mov $16, %rdi\n")
-    s.add("    call __malloc\n")
-    s.add("    movq $2, (%rax)\n")
-    s.add("    add $8, %rax\n")
-    s.add("    movq $0, (%rax)\n")
-    s.add("    mov %rax, " & resolve(d0) & "\n")
+    s.add("    call _new_map\n")
+    s.add(mov("%rax", resolve(d0)))
     return s
 
 x86_64_darwin["MSET"] = proc(d0: string, d1: string, d2: string): string =
@@ -618,10 +711,7 @@ x86_64_darwin["FREE"] = proc(d0: string, d1: string, d2: string): string =
     return to_append
 
 x86_64_darwin["COPY"] = proc(d0, d1, d2: string): string =
-    var s = setSection(".text")
-    s.add(mov(resolve(d0), "%rax"))
-    s.add("    mov %rax, " & resolve(d1) & "\n")
-    return s
+    return setSection(".text") & mov(resolve(d0), resolve(d1))
 
 x86_64_darwin["ITS"] = proc(d0, d1, d2: string): string =
     var s = setSection(".text")
@@ -694,10 +784,12 @@ x86_64_darwin["__comment"] = proc(d0: string, d1: string, d2: string): string =
     return "    # " & d0
 
 x86_64_darwin["MOV"] = proc(d0, d1, d2: string): string =
-    return mov(resolve(d1), resolve(d0))
+    return setSection(".text") & mov(resolve(d1), resolve(d0))
 
 x86_64_darwin["NSUB"] = proc(d0, d1, d2: string): string =
-    return "    sub " & resolve(d0) & ", %rsp\n"
+    if CURRENT_FUNC_NAME.len > 0 and currentFuncFrameAllocated:
+        return ""
+    return setSection(".text") & "    sub " & resolve(d0) & ", %rsp\n"
 
 x86_64_darwin["NADD"] = proc(d0, d1, d2: string): string =
     return "    add " & resolve(d0) & ", %rsp\n"

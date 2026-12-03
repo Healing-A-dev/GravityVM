@@ -14,7 +14,7 @@ type
     heapArrays*: Table[int64, seq[int64]]
     nextHeapId*: int64
     labels*: Table[string, int]
-    callStack*: seq[tuple[returnIp: int, frameIdx: int, destReg: string]]
+    callStack*: seq[tuple[returnIp: int, frameIdx: int, destReg: string, savedCallee: array[0..4, int64]]]
     frameStack*: seq[Table[string, int64]]
     argStack*: seq[int64]
     argFrameBases*: seq[int]
@@ -637,6 +637,22 @@ proc interpretProgram*(instructions: seq[string]): int =
         if state.labels.hasKey(target):
           nextIp = state.labels[target]
 
+    of "4A": # JGE
+      let v1 = resolveVal(a0, state)
+      let v2 = resolveVal(a1, state)
+      let target = a2.replace("[", "").replace("]", "")
+      if untag(v1) >= untag(v2):
+        if state.labels.hasKey(target):
+          nextIp = state.labels[target]
+
+    of "4B": # JLE
+      let v1 = resolveVal(a0, state)
+      let v2 = resolveVal(a1, state)
+      let target = a2.replace("[", "").replace("]", "")
+      if untag(v1) <= untag(v2):
+        if state.labels.hasKey(target):
+          nextIp = state.labels[target]
+
     # --- Functions & Calling Convention ---
     of "1A": # PUSH
       let val = resolveVal(a0, state)
@@ -665,7 +681,8 @@ proc interpretProgram*(instructions: seq[string]): int =
 
       if target.startsWith("F_") or target.startsWith("L"):
         if state.labels.hasKey(target):
-          state.callStack.add((nextIp, state.frameStack.len - 1, a2))
+          let saved = [state.registers[9], state.registers[10], state.registers[11], state.registers[12], state.registers[13]]
+          state.callStack.add((nextIp, state.frameStack.len - 1, a2, saved))
           state.frameStack.add(initTable[string, int64]())
           let newBase = max(0, state.argStack.len - argCount)
           state.argFrameBases.add(newBase)
@@ -683,6 +700,11 @@ proc interpretProgram*(instructions: seq[string]): int =
 
       if state.callStack.len > 0:
         let frame = state.callStack.pop()
+        state.registers[9] = frame.savedCallee[0]
+        state.registers[10] = frame.savedCallee[1]
+        state.registers[11] = frame.savedCallee[2]
+        state.registers[12] = frame.savedCallee[3]
+        state.registers[13] = frame.savedCallee[4]
         discard state.frameStack.pop()
         let oldBase = state.argFrameBases.pop()
         discard state.argFrameCounts.pop()
@@ -698,7 +720,8 @@ proc interpretProgram*(instructions: seq[string]): int =
     of "0L": # EXIT
       if not state.mainInvoked and state.labels.hasKey("F_main"):
         state.mainInvoked = true
-        state.callStack.add((instructions.len, state.frameStack.len - 1, ""))
+        let saved = [state.registers[9], state.registers[10], state.registers[11], state.registers[12], state.registers[13]]
+        state.callStack.add((instructions.len, state.frameStack.len - 1, "", saved))
         state.frameStack.add(initTable[string, int64]())
         state.argFrameBases.add(state.argStack.len)
         state.argFrameCounts.add(0)

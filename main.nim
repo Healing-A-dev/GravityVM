@@ -6,6 +6,7 @@ import core/cache
 import core/memory
 import core/interpreter
 import core/v1_reg_mapper
+import core/peephole
 import codegen/codegen
 
 # --- Argument Parsing --- #
@@ -21,8 +22,11 @@ if valid != 0: quit(valid)
 if vm_interpret:
     quit(interpretProgram(program))
 
-# --- V1-to-Register Lowering Pass --- #
-let effectiveProgram = if gvm_bytecode_version == 1: liftV1ToRegisters(program) else: program
+# --- V1-to-Register Lowering & Peephole Optimization Pass --- #
+let loweredProgram = if gvm_bytecode_version == 1: liftV1ToRegisters(program) else: program
+let isNativeTarget = (c_lang == "native")
+let effectiveProgram = optimizeBytecode(loweredProgram, enableBranchFusion = isNativeTarget)
+analyzeFunctions(effectiveProgram)
 
 # --- Cache Comparison --- #
 loadCacheConfig()

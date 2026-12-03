@@ -1,10 +1,12 @@
-import std/[strutils, tables]
+import std/[strutils, tables, sets]
 import ../../../../core/memory
+import ../../../../core/peephole
 
 # Use the exact table name expected by the VM
 var vm_transpiler_c* = initTable[string, proc(d0: string, d1: string, d2: string): string]()
 var labelCounter: int = 0
 var current_label: string = ""
+var currentFuncFrameAllocated: bool = false
 
 proc getUniqueLabel(prefix: string): string =
   inc labelCounter
@@ -26,14 +28,17 @@ proc resolveC(arg: string): string =
             return "stack[rbp]"
 
     if cleanArg == "%rax" or cleanArg == "sra" or cleanArg == "r0": return "r0"
-    if cleanArg in ["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]:
+    if cleanArg == "r1" or cleanArg == "%rdi": return "reg_rdi"
+    if cleanArg == "r2" or cleanArg == "%rsi": return "reg_rsi"
+    if cleanArg == "r3" or cleanArg == "%rdx": return "srd"
+    if cleanArg == "r4" or cleanArg == "%rcx": return "src"
+    if cleanArg == "r5" or cleanArg == "%r8": return "reg_r8"
+    if cleanArg == "r6" or cleanArg == "%r9": return "reg_r9"
+    if cleanArg in ["r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]:
         return cleanArg
     if cleanArg == "%rbx": return "srb"
-    if cleanArg == "%rcx": return "src"
-    if cleanArg == "%rdx": return "srd"
     if cleanArg == "%rsp": return "rsp"
     if cleanArg == "%rbp": return "rbp"
-    if cleanArg in ["%rdi", "%rsi", "%r8", "%r9"]: return cleanArg.replace("%", "reg_")
 
     if cleanArg.startsWith("@"): return "G_" & cleanArg[1..^1]
     if cleanArg.startsWith("%"): return "B_" & cleanArg[1..^1]
@@ -49,11 +54,28 @@ proc resolveC(arg: string): string =
 vm_transpiler_c["LBL"] = proc(d0, d1, d2: string): string =
     let lbl = d0.replace("[", "").replace("]", "")
     if lbl == "ENTRY":
+        CURRENT_FUNC_NAME = ""
+        currentFuncFrameAllocated = false
         return "ENTRY:\n"
+
+    if lbl in FUNC_SKIP_LABELS:
+        CURRENT_FUNC_NAME = ""
+        currentFuncFrameAllocated = false
 
     var s = lbl & ":\n"
     if lbl.startsWith("F_"):
+        CURRENT_FUNC_NAME = lbl
+        currentFuncFrameAllocated = false
         s &= "    stack[--rsp] = rbp;\n    rbp = rsp;\n"
+        if FUNC_FRAME_INFO.hasKey(lbl):
+            let info = FUNC_FRAME_INFO[lbl]
+            let slots = info.totalFrame div 8
+            if slots > 0:
+                s &= "    rsp -= " & $slots & ";\n"
+                currentFuncFrameAllocated = true
+            let baseSlots = info.baseOff div 8
+            for idx, vreg in info.savedVRegs:
+                s &= "    stack[rbp - " & $(baseSlots + idx + 1) & "] = " & vreg & ";\n"
     else:
         current_label = lbl
     return s
@@ -91,6 +113,12 @@ vm_transpiler_c["RET"] = proc(d0, d1, d2: string): string =
     var s = ""
     if d0 != "" and d0 != "0" and d0 != "00":
         s &= "    r0 = " & resolveC(d0) & ";\n"
+
+    if CURRENT_FUNC_NAME.len > 0 and FUNC_FRAME_INFO.hasKey(CURRENT_FUNC_NAME):
+        let info = FUNC_FRAME_INFO[CURRENT_FUNC_NAME]
+        let baseSlots = info.baseOff div 8
+        for idx, vreg in info.savedVRegs:
+            s &= "    " & vreg & " = stack[rbp - " & $(baseSlots + idx + 1) & "];\n"
 
     # Function epilogue & computed goto return
     s &= "    rsp = rbp;\n"
@@ -390,6 +418,8 @@ vm_transpiler_c["MOV"] = proc(d0, d1, d2: string): string =
     return "    " & resolveC(d0) & " = " & resolveC(d1) & ";\n"
 
 vm_transpiler_c["NSUB"] = proc(d0, d1, d2: string): string =
+    if CURRENT_FUNC_NAME.len > 0 and currentFuncFrameAllocated:
+        return ""
     var val = resolveC(d0)
     try:
         let intVal = parseInt(val)

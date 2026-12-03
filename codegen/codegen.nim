@@ -5,6 +5,7 @@ import osproc
 import os
 import targets/target
 import ../core/pattern
+import ../core/peephole
 
 # Language Packaging
 import targets/transpiler/lua/packaging
@@ -175,10 +176,24 @@ proc C_generateASM*(): void =
         else:
             c_out.writeLine("    .bss")
         c_out.writeLine(c_bss.join(""))
-    if c_data.len > 0:
-        c_out.writeLine("    .data")
-        c_out.writeLine(c_data.join(""))
-    c_out.writeLine(c_text.join(""))
+    if c_data.len > 0 or (not c_generateObjectFile and (vm_target.isNil or vm_target[] != "darwin")):
+        c_out.writeLine("    .section .data")
+        if not c_generateObjectFile and (vm_target.isNil or vm_target[] != "darwin"):
+            c_out.writeLine("    .align 8")
+            c_out.writeLine("    .global __globals_start")
+            c_out.writeLine("__globals_start:")
+        if c_data.len > 0:
+            c_out.writeLine(c_data.join(""))
+        if not c_generateObjectFile and (vm_target.isNil or vm_target[] != "darwin"):
+            c_out.writeLine("    .section .data")
+            c_out.writeLine("    .align 8")
+            c_out.writeLine("    .global __globals_end")
+            c_out.writeLine("__globals_end:")
+    let isX86 = (vm_architecture.isNil or vm_architecture[] == "" or vm_architecture[] == "amd64" or vm_architecture[] == "x86_64")
+    if isX86:
+        c_out.writeLine(optimizeAsmLines(c_text).join(""))
+    else:
+        c_out.writeLine(c_text.join(""))
     if c_rodata.len > 0:
         c_out.writeLine(c_rodata.join(""))
 

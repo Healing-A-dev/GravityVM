@@ -101,6 +101,8 @@ let Instructions*: Table[string, string] = {
     "44":    "ISUB",
     "45":    "IMUL",
     "46":    "IDIV",
+    "4A":    "JGE",
+    "4B":    "JLE",
 
     # Networking #
     "50":    "NET_SOCKET",
@@ -583,6 +585,12 @@ OP["NSUB"] = proc(args: OPARGUMENTS): int =
 OP["NADD"] = proc(args: OPARGUMENTS): int =
     C("VOID", "__comment", "ADD", "NADD", args.memory_address & " => " & args.arg0)
     C("TEXT", "NADD", args.memory_address, args.arg0, args.arg1)
+
+OP["JGE"] = proc(args: OPARGUMENTS): int =
+    C("TEXT", "JGE", args.memory_address, args.arg0, args.arg1); return 0
+
+OP["JLE"] = proc(args: OPARGUMENTS): int =
+    C("TEXT", "JLE", args.memory_address, args.arg0, args.arg1); return 0
 
 
 # ---- NETWORKING ---- #
